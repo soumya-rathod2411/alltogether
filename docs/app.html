@@ -12,11 +12,28 @@
 
  <section id="home" hidden>
   <button class="big" id="beHost">Host: share this computer's audio</button>
+  <button class="big" id="beMovie">Play a movie file (best lip sync)</button>
+  <input type="file" id="file" accept="video/*" hidden>
+  <button class="big" id="beDelayed">Delayed picture (YouTube and other sites)</button>
   <p class="dim">To join, scan the host's QR code with your phone.<br>Hosting needs Chrome or Edge on a computer.</p>
  </section>
 
  <section id="host" hidden>
-  <p id="hostState" role="status">Choose <b>Entire screen</b> and turn on <b>Share system audio</b>.</p>
+  <p id="hostState" role="status">Choose a tab or screen and turn on the audio switch.</p>
+  <div id="late" hidden>
+   <canvas id="screen"></canvas>
+   <p>Picture held back by <b id="hvalue">300</b> ms</p>
+   <input type="range" id="hold" min="0" max="1500" step="25" value="300" aria-label="Picture held back">
+   <p class="dim">Words come before the lips move: move left. Lips move before you hear the words: move right.</p>
+   <button id="full">Full screen</button>
+   <p class="dim">Watch here. Go to the video's own tab only to pause or skip. A black picture means the site blocks copying.</p>
+  </div>
+  <div id="player" hidden>
+   <video id="movie" controls muted playsinline></video>
+   <p>Sound sent early by <b id="lvalue">300</b> ms</p>
+   <input type="range" id="lead" min="0" max="1000" step="25" value="300" aria-label="Sound sent early">
+   <p class="dim">Lips move before you hear the words: move right. Words come before the lips: move left. The laptop stays silent.</p>
+  </div>
   <div id="room" hidden>
    <div id="qr"></div>
    <p><code id="url"></code></p>
@@ -106,26 +123,126 @@ function addMember(conn, msg){
   listMembers();
 }
 
-async function startHost(){
+async function startHost(delayed){
   $('home').hidden = true; $('host').hidden = false;
+  const controller = delayed && window.CaptureController ? new CaptureController() : undefined;
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({
-      video: true,
+      video: delayed ? {displaySurface:'browser', frameRate:30} : true,
+      ...(controller && {controller}),
+      ...(delayed && {selfBrowserSurface:'exclude'}),
       audio: {suppressLocalAudioPlayback:true, echoCancellation:false, noiseSuppression:false, autoGainControl:false, channelCount:2},
       systemAudio: 'include'
     });
   } catch {
     return fail('Screen sharing was cancelled or is not supported here.');
   }
+  // Stay on this tab instead of jumping to the captured one.
+  try { controller?.setFocusBehavior('no-focus-change'); } catch {}
+  const surface = stream.getVideoTracks()[0]?.getSettings().displaySurface;
+  if (delayed && surface && surface !== 'browser') {
+    stream.getTracks().forEach(t => t.stop());
+    return fail('For the delayed picture, choose a Chrome Tab, not a window or the whole screen.');
+  }
   if (!stream.getAudioTracks().length) {
     stream.getTracks().forEach(t => t.stop());
     return fail('No audio was shared. Choose Entire screen (or a tab) and turn on the audio switch.');
   }
+  await openHub();
+  ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks())).connect(source);
+  stream.getTracks().forEach(t => t.onended = stopHost);
+  if (delayed) showLate(stream.getVideoTracks()[0]);
+  openRoom();
+}
+
+/* Delayed picture: keep each captured frame for a while, then draw it. Audio is not delayed. */
+let lateSource = null, frames = [], drawing = 0;
+
+function showLate(track){
+  const canvas = $('screen'), pen = canvas.getContext('2d');
+  const video = lateSource = document.createElement('video');
+  video.muted = true; video.playsInline = true;
+  video.style.cssText = 'position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:.01';
+  video.srcObject = new MediaStream([track]);
+  document.body.append(video);
+  const grab = async () => {
+    if (video !== lateSource) return;
+    video.requestVideoFrameCallback(grab);
+    const time = performance.now(), width = Math.min(1280, video.videoWidth);
+    if (!width || frames.length > 90) return;
+    const image = await createImageBitmap(video, {resizeWidth:width, resizeHeight:Math.round(width * video.videoHeight / video.videoWidth)});
+    if (video !== lateSource) return image.close();
+    frames.push({time, image});
+  };
+  const draw = () => {
+    if (video !== lateSource) return;
+    const due = performance.now() - +$('hold').value;
+    let next = null;
+    while (frames.length && frames[0].time <= due) { next?.close(); next = frames.shift().image; }
+    if (next) {
+      if (canvas.width !== next.width || canvas.height !== next.height) { canvas.width = next.width; canvas.height = next.height; }
+      pen.drawImage(next, 0, 0); next.close();
+    }
+    drawing = requestAnimationFrame(draw);
+  };
+  video.requestVideoFrameCallback(grab);
+  video.play().catch(() => {});
+  $('late').hidden = false;
+  draw();
+}
+
+function hideLate(){
+  cancelAnimationFrame(drawing);
+  lateSource?.remove(); lateSource = null;
+  frames.forEach(f => f.image.close()); frames = [];
+  $('late').hidden = true;
+}
+
+async function openHub(){
   ctx = new AudioContext({latencyHint:'interactive'});
   await ctx.resume();
-  source = ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
-  stream.getTracks().forEach(t => t.onended = stopHost);
+  source = ctx.createGain();      // every listener's delay line hangs off this
+}
 
+/* Movie file mode: the visible video is muted; a second, hidden player runs ahead and feeds the phones. */
+const movie = $('movie');
+let sound = null, follower = null, movieUrl = null;
+
+function follow(){
+  if (!sound) return;
+  const target = movie.currentTime + +$('lead').value / 1000;
+  const error = target - sound.currentTime;
+  if (movie.paused || movie.seeking) {
+    sound.pause();
+    if (Math.abs(error) > 0.05) sound.currentTime = target;
+    return;
+  }
+  if (sound.paused && !sound.ended) sound.play().catch(() => {});
+  // Big gaps: jump. Small ones: speed up or slow down gently until they close.
+  if (Math.abs(error) > 0.25) { sound.currentTime = target; sound.playbackRate = movie.playbackRate; }
+  else sound.playbackRate = movie.playbackRate * (1 + (Math.abs(error) > 0.015 ? Math.max(-0.08, Math.min(0.08, error * 0.8)) : 0));
+}
+
+async function startMovie(file){
+  $('home').hidden = true; $('host').hidden = false;
+  await openHub();
+  movieUrl = URL.createObjectURL(file);
+  movie.src = sound = null;
+  movie.src = movieUrl; movie.muted = true;
+  sound = new Audio(movieUrl);
+  ctx.createMediaElementSource(sound).connect(source);   // not connected to the speakers
+  sound.onerror = () => $('hostState').textContent = 'This file cannot be played. Try an MP4 (H.264 video, AAC audio).';
+  $('player').hidden = false;
+  follower = setInterval(follow, 100);
+  openRoom();
+}
+movie.onvolumechange = () => { if (!movie.muted) movie.muted = true; };
+movie.onplay = movie.onpause = movie.onseeked = follow;
+$('lead').oninput = () => { $('lvalue').textContent = $('lead').value; follow(); };
+$('beMovie').onclick = () => $('file').click();
+$('file').onchange = () => { const f = $('file').files[0]; $('file').value = ''; if (f) startMovie(f); };
+
+function openRoom(){
   const id = 'at-' + [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2,'0')).join('');
   peer = new Peer(id, PEER);
   peer.on('open', () => {
@@ -160,6 +277,11 @@ function stopHost(){
   [...members.keys()].forEach(removeMember);
   stream?.getTracks().forEach(t => t.stop());
   peer?.destroy(); ctx?.close();
+  hideLate();
+  clearInterval(follower); sound?.pause(); sound = null;
+  movie.pause(); movie.removeAttribute('src'); movie.load(); $('player').hidden = true;
+  if (movieUrl) URL.revokeObjectURL(movieUrl);
+  movieUrl = null;
   peer = stream = ctx = source = null;
   $('room').hidden = true; $('test').textContent = 'Start sync test';
   fail('Sharing stopped.');
@@ -176,7 +298,10 @@ function beep(){
     setTimeout(() => $('flash').className = '', 80);
   }, 200 + +$('picture').value);
 }
-$('beHost').onclick = startHost;
+$('beHost').onclick = () => startHost(false);
+$('beDelayed').onclick = () => startHost(true);
+$('hold').oninput = () => $('hvalue').textContent = $('hold').value;
+$('full').onclick = () => $('screen').requestFullscreen();
 $('stop').onclick = stopHost;
 $('picture').oninput = () => $('pvalue').textContent = $('picture').value;
 $('test').onclick = () => {
@@ -231,8 +356,14 @@ $('join').onclick = () => {
   $('controls').hidden = false;
   stayAwake();
   if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({title:'AllTogether', artist:'Live audio'});
+  navigator.mediaSession?.setActionHandler('play', () => { audio.play().catch(() => {}); connect(); });
   connect();
 };
+// AirPods ear detection, phone calls etc. pause the player. Resuming reconnects, so no old audio is queued.
+audio.addEventListener('pause', () => {
+  if (me && audio.srcObject) $('state').textContent = 'Paused. Tap Listen to resume.';
+});
+audio.addEventListener('playing', () => $('state').textContent = 'Listening');
 $('delay').oninput = e => setDelay(+e.target.value);
 document.querySelectorAll('[data-step]').forEach(b => b.onclick = () => setDelay(+$('delay').value + +b.dataset.step));
 let tapped = 0;
