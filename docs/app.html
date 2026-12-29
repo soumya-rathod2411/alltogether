@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AllTogether</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="app">
+<main>
+ <h2><a class="brand" href="index.html">AllTogether</a></h2>
+
+ <section id="home" hidden>
+  <button class="big" id="beHost">Host: share this computer's audio</button>
+  <p class="dim">To join, scan the host's QR code with your phone.<br>Hosting needs Chrome or Edge on a computer.</p>
+ </section>
+
+ <section id="host" hidden>
+  <p id="hostState" role="status">Choose <b>Entire screen</b> and turn on <b>Share system audio</b>.</p>
+  <div id="room" hidden>
+   <div id="qr"></div>
+   <p><code id="url"></code></p>
+   <p>Listeners: <b id="count">0</b></p>
+   <ul id="members"></ul>
+   <div id="flash"></div>
+   <button id="test">Start sync test</button>
+   <p>Picture delay: <b id="pvalue">250</b> ms</p>
+   <input type="range" id="picture" min="0" max="1000" step="10" value="250" aria-label="Picture delay">
+   <p class="dim">The person who hears the beep latest moves this until flash and beep match. Others then raise the delay on their phones. Keep this tab open.</p>
+   <button id="stop">Stop sharing</button>
+  </div>
+ </section>
+
+ <section id="member" hidden>
+  <p class="dim">Connect your earbuds to this phone first.</p>
+  <input type="text" id="name" placeholder="Your name" maxlength="30">
+  <button class="big" id="join">Listen</button>
+  <p id="state" role="status"></p>
+  <div id="controls" hidden>
+   <p>Extra delay: <b id="value">0</b> ms</p>
+   <input type="range" id="delay" min="0" max="1000" step="10" value="0" aria-label="Extra delay">
+   <button data-step="-10">&minus; 10 ms</button><button data-step="10">+ 10 ms</button>
+   <p class="dim">Raise this if you hear sound before you see it.</p>
+   <button id="dim">Black screen</button>
+  </div>
+  <audio id="audio" autoplay playsinline></audio>
+ </section>
+</main>
+<div id="cover">Tap twice to return</div>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@2.0.4/dist/qrcode.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+// PeerJS's free server only introduces the two devices; audio goes directly between them.
+// STUN helps them find each other. There is deliberately no TURN relay.
+const PEER = Object.assign({config:{iceServers:[{urls:'stun:stun.l.google.com:19302'}]}}, window.PEER_OPTIONS);
+const room = new URLSearchParams(location.hash.slice(1)).get('room');
+const store = {
+  get(k){ try { return localStorage.getItem(k) } catch { return null } },
+  set(k,v){ try { localStorage.setItem(k,v) } catch {} }
+};
+const stereo = sdp => {
+  const m = sdp.match(/a=rtpmap:(\d+) opus\/48000\/2/i);
+  if (!m) return sdp;
+  return sdp.replace(new RegExp(`a=fmtp:${m[1]} [^\\r\\n]*`),
+    line => line.includes('stereo=1') ? line : line + ';stereo=1;sprop-stereo=1;maxaveragebitrate=128000');
+};
+let wakeLock = null;
+async function stayAwake(){ try { wakeLock = await navigator.wakeLock.request('screen'); } catch {} }
+
+/* ---------- host ---------- */
+let peer = null, stream = null, ctx = null, source = null, beeper = null;
+const members = new Map();
+
+function listMembers(){
+  $('count').textContent = members.size;
+  $('members').replaceChildren(...[...members.values()].map(m => {
+    const li = document.createElement('li');
+    li.textContent = `${m.name}: delay ${Math.round(m.delay.delayTime.value * 1000)} ms`;
+    return li;
+  }));
+}
+const seconds = ms => Math.max(0, Math.min(1000, +ms || 0)) / 1000;
+
+function removeMember(id){
+  const m = members.get(id);
+  if (!m) return;
+  members.delete(id);
+  source.disconnect(m.delay);
+  m.call.close(); m.conn.close();
+  listMembers();
+}
+
+function addMember(conn, msg){
+  removeMember(conn.peer);
+  if (members.size >= 12) return conn.close();
+  const delay = ctx.createDelay(1), out = ctx.createMediaStreamDestination();
+  delay.delayTime.value = seconds(msg.delay);
+  source.connect(delay).connect(out);
+  const call = peer.call(conn.peer, out.stream, {sdpTransform:stereo});
+  members.set(conn.peer, {conn, call, delay, name:String(msg.name || 'Phone').slice(0, 30)});
+  call.peerConnection.addEventListener('connectionstatechange', () => {
+    if (['failed','closed'].includes(call.peerConnection.connectionState) && members.get(conn.peer)?.call === call) removeMember(conn.peer);
+  });
+  listMembers();
+}
+
+async function startHost(){
+  $('home').hidden = true; $('host').hidden = false;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: true,
+      audio: {suppressLocalAudioPlayback:true, echoCancellation:false, noiseSuppression:false, autoGainControl:false, channelCount:2},
+      systemAudio: 'include'
+    });
+  } catch {
+    return fail('Screen sharing was cancelled or is not supported here.');
+  }
+  if (!stream.getAudioTracks().length) {
+    stream.getTracks().forEach(t => t.stop());
+    return fail('No audio was shared. Choose Entire screen (or a tab) and turn on the audio switch.');
+  }
+  ctx = new AudioContext({latencyHint:'interactive'});
+  await ctx.resume();
+  source = ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
+  stream.getTracks().forEach(t => t.onended = stopHost);
+
+  const id = 'at-' + [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2,'0')).join('');
+  peer = new Peer(id, PEER);
+  peer.on('open', () => {
+    const url = location.href.split('#')[0] + '#room=' + id;
+    const code = qrcode(0, 'M'); code.addData(url); code.make();
+    $('qr').innerHTML = code.createSvgTag({scalable:true});
+    $('url').textContent = url;
+    $('hostState').textContent = 'Sharing. Scan with each phone.';
+    $('room').hidden = false;
+  });
+  peer.on('connection', conn => {
+    conn.on('data', msg => {
+      if (msg?.type === 'join') addMember(conn, msg);
+      if (msg?.type === 'delay' && members.has(conn.peer)) {
+        members.get(conn.peer).delay.delayTime.value = seconds(msg.ms);
+        listMembers();
+      }
+    });
+    conn.on('close', () => { if (members.get(conn.peer)?.conn === conn) removeMember(conn.peer); });
+  });
+  peer.on('disconnected', () => { if (peer && !peer.destroyed) peer.reconnect(); });
+  peer.on('error', e => $('hostState').textContent = 'Connection service problem: ' + e.type);
+}
+
+function fail(text){
+  $('hostState').textContent = text;
+  $('home').hidden = false;
+}
+
+function stopHost(){
+  clearInterval(beeper); beeper = null;
+  [...members.keys()].forEach(removeMember);
+  stream?.getTracks().forEach(t => t.stop());
+  peer?.destroy(); ctx?.close();
+  peer = stream = ctx = source = null;
+  $('room').hidden = true; $('test').textContent = 'Start sync test';
+  fail('Sharing stopped.');
+}
+
+function beep(){
+  const when = ctx.currentTime + 0.2, osc = ctx.createOscillator(), gain = ctx.createGain();
+  osc.frequency.value = 1000; gain.gain.value = 0.4;
+  osc.connect(gain);
+  members.forEach(m => gain.connect(m.delay));     // straight to the phones, in tab or system mode
+  osc.start(when); osc.stop(when + 0.08);
+  setTimeout(() => {
+    $('flash').className = 'on';
+    setTimeout(() => $('flash').className = '', 80);
+  }, 200 + +$('picture').value);
+}
+$('beHost').onclick = startHost;
+$('stop').onclick = stopHost;
+$('picture').oninput = () => $('pvalue').textContent = $('picture').value;
+$('test').onclick = () => {
+  if (beeper) { clearInterval(beeper); beeper = null; $('test').textContent = 'Start sync test'; return; }
+  beeper = setInterval(beep, 2000); $('test').textContent = 'Stop sync test';
+};
+
+/* ---------- member ---------- */
+const audio = $('audio');
+let me = null, link = null, retry = null;
+
+function setDelay(ms, send = true){
+  ms = Math.max(0, Math.min(1000, ms));
+  $('delay').value = ms; $('value').textContent = ms; store.set('delay', ms);
+  if (send && link?.open) link.send({type:'delay', ms});
+}
+
+function connect(){
+  clearTimeout(retry);
+  me?.destroy();
+  $('state').textContent = 'Connecting…';
+  const mine = me = new Peer(PEER);
+  const again = text => {
+    if (mine !== me) return;
+    $('state').textContent = text;
+    clearTimeout(retry); retry = setTimeout(connect, 3000);
+  };
+  mine.on('open', () => {
+    link = mine.connect(room, {reliable:true});
+    link.on('open', () => link.send({type:'join', name:$('name').value || 'Phone', delay:+$('delay').value}));
+    link.on('close', () => again('Host disconnected, retrying…'));
+  });
+  mine.on('call', call => {
+    call.answer(undefined, {sdpTransform:stereo});
+    call.on('stream', remote => {
+      clearTimeout(retry);
+      audio.srcObject = remote;
+      audio.play().then(() => $('state').textContent = 'Listening',
+                        () => $('state').textContent = 'Tap Listen again to start sound.');
+    });
+    call.peerConnection.addEventListener('connectionstatechange', () => {
+      if (['failed','disconnected'].includes(call.peerConnection.connectionState)) again('Connection lost, retrying…');
+    });
+  });
+  mine.on('error', e => again(e.type === 'peer-unavailable' ? 'Host not found, retrying…' : 'Cannot connect, retrying…'));
+  retry = setTimeout(() => again('Still trying. Check that you are on the same network.'), 15000);
+}
+
+$('join').onclick = () => {
+  store.set('name', $('name').value);
+  audio.play().catch(() => {});     // unlock audio during the tap (iOS)
+  $('controls').hidden = false;
+  stayAwake();
+  if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({title:'AllTogether', artist:'Live audio'});
+  connect();
+};
+$('delay').oninput = e => setDelay(+e.target.value);
+document.querySelectorAll('[data-step]').forEach(b => b.onclick = () => setDelay(+$('delay').value + +b.dataset.step));
+let tapped = 0;
+$('dim').onclick = () => $('cover').style.display = 'flex';
+$('cover').onclick = () => { if (Date.now() - tapped < 500) $('cover').style.display = 'none'; tapped = Date.now(); };
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && me) { stayAwake(); audio.play().catch(() => {}); }
+});
+
+if (room) {
+  $('member').hidden = false;
+  $('name').value = store.get('name') || '';
+  setDelay(+store.get('delay') || 0, false);
+} else $('home').hidden = false;
+addEventListener('hashchange', () => location.reload());
+</script>
+</body>
+</html>

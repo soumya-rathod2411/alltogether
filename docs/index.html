@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AllTogether: one screen, everyone's own earbuds</title>
+<meta name="description" content="Watch a movie together on a laptop while each person listens on their own phone and earbuds.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav class="wrap">
+ <a class="brand" href="index.html">AllTogether</a>
+ <a class="button" href="app.html">Open the app</a>
+</nav>
+
+<main>
+ <div class="wrap hero">
+  <div>
+   <h1>One screen.<br><em>Everyone's own earbuds.</em></h1>
+   <p class="lead">Play the movie on your laptop. Each friend hears it on their own phone, so nobody else in the room is disturbed.</p>
+   <a class="button main" href="app.html">Host a movie night</a>
+   <a class="button" href="#how">How it works</a>
+  </div>
+  <div role="img" aria-label="A laptop sending sound to four phones">
+   <div class="screen"></div><div class="base"></div>
+   <div class="phones">
+    <div class="phone"><i></i><i></i><i></i></div><div class="phone"><i></i><i></i><i></i></div>
+    <div class="phone"><i></i><i></i><i></i></div><div class="phone"><i></i><i></i><i></i></div>
+   </div>
+  </div>
+ </div>
+
+ <section class="band" id="how"><div class="wrap">
+  <h2>How it works</h2>
+  <ol class="steps">
+   <li><h3>Share</h3><p>Open the app on the laptop, press Host and share the entire screen with system audio.</p></li>
+   <li><h3>Scan</h3><p>Friends connect their earbuds to their phones, then scan the QR code.</p></li>
+   <li><h3>Listen</h3><p>Everyone taps Listen. Each person has their own delay control.</p></li>
+  </ol>
+ </div></section>
+
+ <section class="band"><div class="wrap">
+  <h2>What works where</h2>
+  <div class="scroll"><table>
+   <tr><th>Device</th><th>Host</th><th>Listen</th></tr>
+   <tr><td>Windows or Mac computer (Chrome, Edge)</td><td>Yes, system audio support varies on Mac</td><td>Yes</td></tr>
+   <tr><td>iPhone or iPad</td><td>No</td><td>Yes</td></tr>
+   <tr><td>Android phone or tablet</td><td>No</td><td>Yes</td></tr>
+  </table></div>
+ </div></section>
+
+ <section class="band"><div class="wrap">
+  <h2>Before movie night</h2>
+  <p>This is an early version, so try it once before inviting everyone.</p>
+  <ul>
+   <li>Put the laptop and phones on the same Wi-Fi or hotspot.</li>
+   <li>Bluetooth adds delay, so lips may not match. A video player with an audio offset, such as VLC, can correct it.</li>
+   <li>If sound stops when a phone locks, keep the screen on.</li>
+  </ul>
+ </div></section>
+</main>
+
+<footer><div class="wrap dim">Open source under the MIT license. Audio goes directly from the laptop to the phones; a public server is used only to introduce them.</div></footer>
+</body>
+</html>

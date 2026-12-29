@@ -1,0 +1,12 @@
+aiohttp>=3.11
+aiortc>=1.18
+av
+numpy
+qrcode>=8
+ifaddr
+pystray
+pillow
+pyaudiowpatch; sys_platform == "win32"
+pycaw; sys_platform == "win32"
+comtypes; sys_platform == "win32"
+sounddevice; sys_platform == "darwin"

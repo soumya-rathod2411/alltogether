@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AllTogether</title>
+<style>
+ body{font:16px system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:24px;text-align:center}
+ main{max-width:420px;margin:auto}
+ button{font:inherit;border:0;border-radius:12px;padding:14px 18px;background:#333;color:#eee;touch-action:manipulation}
+ #join{width:100%;background:#635bff;font-size:22px;padding:20px}
+ input[type=range]{width:100%;margin:16px 0}
+ input[type=text]{font:inherit;width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #444;background:#1c1c1c;color:#eee;margin-bottom:12px}
+ .row{display:flex;gap:8px;justify-content:center;align-items:center}
+ .dim{color:#999;font-size:14px}
+ #cover{position:fixed;inset:0;background:#000;color:#333;display:none;align-items:center;justify-content:center}
+</style>
+</head>
+<body>
+<main>
+ <h2>AllTogether</h2>
+ <p class="dim">Connect your earbuds to this phone first.</p>
+ <input type="text" id="name" placeholder="Your name" maxlength="30">
+ <button id="join">Listen</button>
+ <p id="state" role="status"></p>
+ <div id="controls" hidden>
+  <p>Extra delay: <b id="value">0</b> ms</p>
+  <input type="range" id="delay" min="0" max="1000" step="10" value="0" aria-label="Extra delay">
+  <div class="row"><button data-step="-10">&minus; 10 ms</button><button data-step="10">+ 10 ms</button></div>
+  <p class="dim">Raise this if you hear sound <b>before</b> you see it. If you hear it <b>after</b>, the picture on the laptop must be delayed.</p>
+  <div class="row"><button id="dim">Black screen</button><button id="leave">Leave</button></div>
+  <p class="dim" id="stats"></p>
+  <p class="dim">Volume: use the phone's buttons. If sound stops when the screen locks, set Auto-Lock / screen timeout to the longest option and use Black screen.</p>
+ </div>
+ <audio id="audio" autoplay playsinline></audio>
+</main>
+<div id="cover">Tap twice to return</div>
+<script>
+const $ = id => document.getElementById(id);
+const token = new URLSearchParams(location.search).get('k') || '';
+const audio = $('audio');
+const store = {
+  get(k){ try { return localStorage.getItem(k) } catch { return null } },
+  set(k,v){ try { localStorage.setItem(k,v) } catch {} }
+};
+let pc = null, id = null, wanted = false, timer = null, sendTimer = null, attempt = 0;
+$('name').value = store.get('name') || '';
+setDelay(+store.get('delay') || 0, false);
+
+const post = (url, body) => fetch(url, {method:'POST', headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({...body, token}), keepalive:true});
+
+function stereo(sdp){
+  const m = sdp.match(/a=rtpmap:(\d+) opus\/48000\/2/i);
+  if (!m) return sdp;
+  return sdp.replace(new RegExp(`a=fmtp:${m[1]} [^\\r\\n]*`), line => line.includes('stereo=1') ? line : line + ';stereo=1;sprop-stereo=1');
+}
+
+async function connect(){
+  const mine = ++attempt;
+  clearTimeout(timer);
+  if (pc) pc.close();
+  if (id) post('/api/member', {id, leave:true}).catch(()=>{});
+  id = null;
+  $('state').textContent = 'Connecting…';
+  const conn = pc = new RTCPeerConnection({iceServers:[]});
+  conn.addTransceiver('audio', {direction:'recvonly'});
+  conn.ontrack = e => {
+    audio.srcObject = e.streams[0] || new MediaStream([e.track]);
+    audio.play().catch(() => { $('state').textContent = 'Tap Listen again to start sound.'; });
+  };
+  conn.onconnectionstatechange = () => {
+    if (conn !== pc) return;
+    const s = conn.connectionState;
+    clearTimeout(timer);
+    if (s === 'connected') $('state').textContent = 'Listening';
+    else if (wanted && (s === 'failed' || s === 'disconnected')) {
+      $('state').textContent = 'Connection lost, retrying…';
+      timer = setTimeout(connect, 3000);
+    }
+  };
+  try {
+    const offer = await conn.createOffer();
+    await conn.setLocalDescription({type:'offer', sdp:stereo(offer.sdp)});
+    await new Promise(done => {
+      if (conn.iceGatheringState === 'complete') return done();
+      conn.addEventListener('icegatheringstatechange', () => conn.iceGatheringState === 'complete' && done());
+      setTimeout(done, 1000);
+    });
+    const res = await post('/api/offer', {sdp:conn.localDescription.sdp, name:$('name').value || 'Phone', delay:+$('delay').value});
+    if (!res.ok) { const e = new Error(await res.text()); e.final = res.status === 403; throw e; }
+    const answer = await res.json();
+    if (mine !== attempt || !wanted) { post('/api/member', {id:answer.id, leave:true}); return; }
+    id = answer.id;
+    await conn.setRemoteDescription({type:'answer', sdp:answer.sdp});
+  } catch (e) {
+    if (mine !== attempt || !wanted) return;
+    $('state').textContent = e.final ? e.message : 'Cannot reach the host, retrying…';
+    if (!e.final) timer = setTimeout(connect, 3000);
+  }
+}
+
+$('join').onclick = () => {
+  wanted = true;
+  store.set('name', $('name').value);
+  audio.play().catch(()=>{});          // unlock audio while handling the tap (iOS)
+  $('controls').hidden = false;
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({title:'AllTogether', artist:'Live audio'});
+    navigator.mediaSession.setActionHandler('play', () => audio.play());
+    navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+  }
+  connect();
+};
+
+$('leave').onclick = () => {
+  wanted = false; attempt++; clearTimeout(timer);
+  if (id) post('/api/member', {id, leave:true}).catch(()=>{});
+  if (pc) pc.close();
+  pc = id = null; audio.srcObject = null;
+  $('controls').hidden = true; $('state').textContent = ''; $('stats').textContent = '';
+};
+
+function setDelay(ms, send=true){
+  ms = Math.max(0, Math.min(1000, ms));
+  $('delay').value = ms; $('value').textContent = ms; store.set('delay', ms);
+  clearTimeout(sendTimer);
+  if (send) sendTimer = setTimeout(() => id && post('/api/member', {id, delay:ms}), 150);
+}
+$('delay').oninput = e => setDelay(+e.target.value);
+document.querySelectorAll('[data-step]').forEach(b => b.onclick = () => setDelay(+$('delay').value + +b.dataset.step));
+
+let last = 0;
+$('dim').onclick = () => $('cover').style.display = 'flex';
+$('cover').onclick = () => { if (Date.now() - last < 500) $('cover').style.display = 'none'; last = Date.now(); };
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden && wanted) audio.play().catch(()=>{}); });
+
+let prev = null;
+setInterval(async () => {
+  if (!pc || pc.connectionState !== 'connected') return;
+  (await pc.getStats()).forEach(r => {
+    if (r.type !== 'inbound-rtp' || !r.jitterBufferEmittedCount) return;
+    if (prev && r.jitterBufferEmittedCount > prev.count) {
+      const ms = 1000 * (r.jitterBufferDelay - prev.delay) / (r.jitterBufferEmittedCount - prev.count);
+      $('stats').textContent = `Network buffer ${Math.round(ms)} ms · packets lost ${r.packetsLost}`;
+    }
+    prev = {delay:r.jitterBufferDelay, count:r.jitterBufferEmittedCount};
+  });
+}, 2000);
+</script>
+</body>
+</html>
